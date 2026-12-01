@@ -24,47 +24,22 @@ extension AuvasaClient {
         return map
     }
 
-    /// Finds a matching trip update using multiple strategies
-    /// 1. First tries exact tripId match
-    /// 2. Then tries routeId + startTime match
-    /// 3. Falls back to routeId + stopSequence (if route+time fails, pick trip with our stop)
-    func findMatchingTripUpdate(
+    /// Finds the trip update for a scheduled trip
+    /// 1. Exact tripId match
+    /// 2. routeId + startTime match, for feeds whose trip IDs differ from the static GTFS
+    ///
+    /// Returns nil rather than guessing: another trip of the same route is a different bus,
+    /// and borrowing its times shows wrong arrivals (e.g. an hour early).
+    nonisolated func findMatchingTripUpdate(
         for trip: Trip,
         firstDepartureTime: String,
-        stopSequence: Int,
         in updates: [TripUpdate]
-    ) async -> TripUpdate? {
-        // Strategy 1: Exact trip ID match
+    ) -> TripUpdate? {
         if let exactMatch = updates.first(where: { $0.trip.tripId == trip.id }) {
             return exactMatch
         }
-
-        // Strategy 2: Match by route + start time (most reliable when available)
-        // GTFS-RT provides start_time which should match the first departure time of the trip
-        if
-            let routeTimeMatch = updates.first(where: { update in
-                guard
-                    let rtRouteId = update.trip.routeId,
-                    let rtStartTime = update.trip.startTime else
-                {
-                    return false
-                }
-                return rtRouteId == trip.routeId && rtStartTime == firstDepartureTime
-            })
-        {
-            return routeTimeMatch
-        }
-
-        // Strategy 3: Match by route + stopSequence (fallback when startTime doesn't match)
-        // Find trips with matching route that have our stopSequence
         return updates.first { update in
-            guard let rtRouteId = update.trip.routeId, rtRouteId == trip.routeId else { return false }
-
-            // Check if this trip update has our stopSequence
-            return update.stopTimeUpdates.contains { st in
-                guard let seq = st.stopSequence else { return false }
-                return seq == Int32(stopSequence)
-            }
+            update.trip.routeId == trip.routeId && update.trip.startTime == firstDepartureTime
         }
     }
 
@@ -104,10 +79,9 @@ extension AuvasaClient {
             }
 
             // Use smart matching to find corresponding real-time update
-            let matchingUpdate = await findMatchingTripUpdate(
+            let matchingUpdate = findMatchingTripUpdate(
                 for: trip,
                 firstDepartureTime: firstDepartureTime,
-                stopSequence: Int(stopTime.stopSequence),
                 in: realtimeUpdates
             )
 
