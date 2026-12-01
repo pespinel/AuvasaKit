@@ -282,7 +282,7 @@ public actor ScheduleService {
             serviceId: gtfsTrip.serviceId,
             headsign: gtfsTrip.headsign,
             shortName: gtfsTrip.shortName,
-            directionId: gtfsTrip.directionId > 0 ? Int(gtfsTrip.directionId) : nil,
+            directionId: Int(gtfsTrip.directionId),
             blockId: gtfsTrip.blockId,
             shapeId: gtfsTrip.shapeId,
             wheelchairAccessible: WheelchairAccessibility(rawValue: Int(gtfsTrip.wheelchairAccessible)) ?? .unknown,

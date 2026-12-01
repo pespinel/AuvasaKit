@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `getNextArrivals` no longer borrows real-time data from another trip of the same route when a scheduled trip has no update of its own, which showed arrivals up to two hours early or late
+- Static trips in direction 0 reported `directionId` as `nil` instead of `0`
 
 ## [1.1.0]
 
