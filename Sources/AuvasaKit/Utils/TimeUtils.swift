@@ -79,8 +79,7 @@ public enum TimeUtils {
     /// TimeUtils.currentGTFSTime(now) // Returns "14:30:45"
     /// ```
     public static func currentGTFSTime(_ date: Date = Date()) -> String {
-        let calendar = Foundation.Calendar.current
-        let components = calendar.dateComponents([.hour, .minute, .second], from: date)
+        let components = TransitClock.calendar.dateComponents([.hour, .minute, .second], from: date)
         return String(
             format: "%02d:%02d:%02d",
             components.hour ?? 0,
@@ -98,10 +97,7 @@ public enum TimeUtils {
     /// TimeUtils.parseGTFSDate("20231225") // Returns Date for Dec 25, 2023
     /// ```
     public static func parseGTFSDate(_ dateString: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd"
-        formatter.timeZone = TimeZone(identifier: "Europe/Madrid")
-        return formatter.date(from: dateString)
+        TransitClock.serviceDay(fromDateString: dateString)
     }
 
     /// Converts Date to GTFS date string
@@ -114,17 +110,14 @@ public enum TimeUtils {
     /// TimeUtils.formatGTFSDate(date) // Returns "20231225"
     /// ```
     public static func formatGTFSDate(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd"
-        formatter.timeZone = TimeZone(identifier: "Europe/Madrid")
-        return formatter.string(from: date)
+        TransitClock.serviceDateString(date)
     }
 
     /// Gets the day of week for a date (0 = Sunday, 6 = Saturday)
     /// - Parameter date: Date to check
     /// - Returns: Day of week (0-6)
     public static func dayOfWeek(_ date: Date) -> Int {
-        let calendar = Foundation.Calendar.current
+        let calendar = TransitClock.calendar
         let components = calendar.dateComponents([.weekday], from: date)
         return (components.weekday ?? 1) - 1 // Convert 1-7 to 0-6
     }

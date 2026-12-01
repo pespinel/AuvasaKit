@@ -39,6 +39,19 @@ public actor APIClient {
         request.timeoutInterval = timeout
 
         do {
+            return try await perform(request)
+        } catch NetworkError.noConnection where !Task.isCancelled {
+            // A connection dropped while the app was suspended fails once on resume: retry once
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            return try await perform(request)
+        } catch NetworkError.serverError(let statusCode) where [502, 503, 504].contains(statusCode) {
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            return try await perform(request)
+        }
+    }
+
+    private func perform(_ request: URLRequest) async throws -> Data {
+        do {
             let (data, response) = try await session.data(for: request)
 
             guard let httpResponse = response as? HTTPURLResponse else {
@@ -58,7 +71,13 @@ public actor APIClient {
         } catch let error as NetworkError {
             throw error
         } catch let error as URLError {
+            // A cancelled task is not a network failure: let callers see the cancellation
+            if error.code == .cancelled, Task.isCancelled {
+                throw CancellationError()
+            }
             throw mapURLError(error)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw NetworkError.unknown(error)
         }

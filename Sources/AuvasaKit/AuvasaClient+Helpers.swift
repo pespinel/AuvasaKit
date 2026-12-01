@@ -1,325 +1,465 @@
 import Foundation
 
-// MARK: - Private Helpers Extension
+/// What the real-time feed says about one scheduled visit of a trip to a stop
+enum RealtimeEstimate: Equatable {
+    /// No usable real-time information: show the scheduled time
+    case none
+    /// The trip will not stop here (SKIPPED)
+    case skipped
+    /// The whole trip is canceled
+    case canceled
+    /// The bus is already past this stop: the feed only has updates for later stops
+    case passed
+    /// Estimated time and delay in seconds against the schedule
+    case estimate(time: Date, delay: Int)
+}
+
+// MARK: - Arrival Helpers
 
 extension AuvasaClient {
-    /// Gets current time in HH:MM:SS format
-    func getCurrentTimeString() -> String {
-        let calendar = Foundation.Calendar.current
-        let now = Date()
-        let hour = calendar.component(.hour, from: now)
-        let minute = calendar.component(.minute, from: now)
-        let second = calendar.component(.second, from: now)
-        return String(format: "%02d:%02d:%02d", hour, minute, second)
-    }
+    /// How far back scheduled departures are read, so a late bus stays listed after its scheduled
+    /// time until its estimate passes
+    static let lateBusLookBehind: TimeInterval = 60 * 60
 
-    /// Creates a map of tripId to TripUpdate for quick lookup
-    func createTripUpdateMap(from updates: [TripUpdate]) -> [String: TripUpdate] {
-        var map: [String: TripUpdate] = [:]
-        for update in updates {
-            if let tripId = update.trip.tripId {
-                map[tripId] = update
-            }
-        }
-        return map
-    }
+    /// How long an arrival stays listed after its best time
+    static let passedArrivalGrace: TimeInterval = 30
 
-    /// Finds the trip update for a scheduled trip
+    /// Finds the trip update for a scheduled trip run on a service date
     /// 1. Exact tripId match
-    /// 2. routeId + startTime match, for feeds whose trip IDs differ from the static GTFS
+    /// 2. routeId + startTime (+ directionId), for feeds whose trip IDs differ from the static GTFS
     ///
-    /// Returns nil rather than guessing: another trip of the same route is a different bus,
-    /// and borrowing its times shows wrong arrivals (e.g. an hour early).
+    /// Either way the update must not name another service date or direction. Returns nil rather
+    /// than guessing: another trip of the same route is a different bus, and borrowing its times
+    /// shows wrong arrivals (e.g. an hour early).
     nonisolated func findMatchingTripUpdate(
         for trip: Trip,
         firstDepartureTime: String,
+        serviceDate: String? = nil,
         in updates: [TripUpdate]
     ) -> TripUpdate? {
-        if let exactMatch = updates.first(where: { $0.trip.tripId == trip.id }) {
+        func sameRun(_ update: TripUpdate) -> Bool {
+            if let serviceDate, let startDate = update.trip.startDate, startDate != serviceDate {
+                return false
+            }
+            if
+                let direction = update.trip.directionId, let tripDirection = trip.directionId,
+                direction != tripDirection
+            {
+                return false
+            }
+            return true
+        }
+
+        if let exactMatch = updates.first(where: { $0.trip.tripId == trip.id && sameRun($0) }) {
             return exactMatch
         }
         return updates.first { update in
-            update.trip.routeId == trip.routeId && update.trip.startTime == firstDepartureTime
+            update.trip.routeId == trip.routeId && update.trip.startTime == firstDepartureTime && sameRun(update)
         }
     }
 
-    /// Builds arrivals from stop times and trip updates using smart matching
-    /// Filters out trips whose service is not active on the current date
-    /// Uses multiple matching strategies: exact tripId, then route+startTime
-    func buildArrivals(
-        from stopTimes: [StopTime],
-        stopId: String,
-        realtimeUpdates: [TripUpdate]
-    ) async throws -> [Arrival] {
-        var arrivals: [Arrival] = []
-        let now = Date()
+    /// Real-time estimate for a scheduled visit, following the GTFS-RT rules:
+    /// - the update for this stop sequence wins (stopId only when the feed gives no sequence, as a
+    ///   loop line visits the same stop twice);
+    /// - otherwise the delay of the last earlier stop carries forward (NO_DATA stops it);
+    /// - updates only for later stops mean the bus has passed this one;
+    /// - otherwise a trip-level delay applies.
+    nonisolated func realtimeEstimate(
+        for stopTime: StopTime,
+        scheduledDate: Date,
+        tripStopTimes: [StopTime],
+        serviceDay: Date,
+        update: TripUpdate?
+    ) -> RealtimeEstimate {
+        guard let update else { return .none }
 
-        for stopTime in stopTimes {
-            guard
-                let trip = try await scheduleService.fetchTrip(id: stopTime.tripId),
-                let route = try await routeService.fetchRoute(id: trip.routeId),
-                let scheduledDate = convertStopTimeToDate(stopTime.departureTime, on: now) else
+        func sequence(of stopUpdate: StopTimeUpdate) -> Int? {
+            if let sequence = stopUpdate.stopSequence {
+                return sequence
+            }
+            guard let stopId = stopUpdate.stopId else { return nil }
+            return tripStopTimes.first { $0.stopId == stopId }?.stopSequence
+        }
+
+        let updates = update.stopTimeUpdates
+            .compactMap { stopUpdate in sequence(of: stopUpdate).map { (sequence: $0, update: stopUpdate) } }
+            .sorted { $0.sequence < $1.sequence }
+        let target = stopTime.stopSequence
+
+        if let own = updates.last(where: { $0.sequence == target })?.update {
+            switch own.scheduleRelationship {
+            case .skipped: return .skipped
+            case .noData: return .none
+            case .scheduled: break
+            }
+            if let delay = Self.delay(of: own, scheduledDate: scheduledDate) {
+                return .estimate(time: scheduledDate.addingTimeInterval(TimeInterval(delay)), delay: delay)
+            }
+        }
+
+        if let previous = updates.last(where: { $0.sequence < target && $0.update.scheduleRelationship != .skipped }) {
+            if previous.update.scheduleRelationship == .noData {
+                return .none
+            }
+            if
+                let previousStop = tripStopTimes.first(where: { $0.stopSequence == previous.sequence }),
+                let previousScheduled = TransitClock.date(
+                    gtfsTime: previous.update.departure != nil ? previousStop.departureTime : previousStop.arrivalTime,
+                    serviceDay: serviceDay
+                ),
+                let delay = Self.delay(of: previous.update, scheduledDate: previousScheduled)
             {
-                continue
+                return .estimate(time: scheduledDate.addingTimeInterval(TimeInterval(delay)), delay: delay)
             }
-
-            // Filter out trips whose service is not active today
-            let isActive = try await scheduleService.isServiceActive(serviceId: trip.serviceId, on: now)
-            guard isActive else {
-                Logger.database.debug(
-                    "Skipping trip \(trip.id) with inactive service \(trip.serviceId)"
-                )
-                continue
-            }
-
-            // Get first departure time of this trip for matching with GTFS-RT start_time
-            let tripStopTimes = try await scheduleService.fetchStopTimes(tripId: trip.id)
-            guard let firstDepartureTime = tripStopTimes.first?.departureTime else {
-                continue
-            }
-
-            // Use smart matching to find corresponding real-time update
-            let matchingUpdate = findMatchingTripUpdate(
-                for: trip,
-                firstDepartureTime: firstDepartureTime,
-                in: realtimeUpdates
-            )
-
-            let (estimatedDate, delay) = extractRealtimeInfo(
-                for: stopId,
-                stopTime: stopTime,
-                tripUpdate: matchingUpdate,
-                scheduledDate: scheduledDate
-            )
-
-            arrivals.append(Arrival(
-                stopId: stopId,
-                route: route,
-                trip: trip,
-                scheduledTime: scheduledDate,
-                estimatedTime: estimatedDate,
-                delay: delay,
-                realtimeAvailable: estimatedDate != nil,
-                stopSequence: stopTime.stopSequence
-            ))
         }
 
-        return arrivals
+        if let first = updates.first, first.sequence > target {
+            return .passed
+        }
+
+        if let delay = update.delay {
+            return .estimate(time: scheduledDate.addingTimeInterval(TimeInterval(delay)), delay: delay)
+        }
+        return .none
     }
 
-    /// Builds arrivals from stop times and trip updates
-    /// Filters out trips whose service is not active on the current date
-    func buildArrivals(
-        from stopTimes: [StopTime],
-        stopId: String,
-        tripUpdateMap: [String: TripUpdate]
-    ) async throws -> [Arrival] {
+    /// Delay in seconds a stop time update gives against a scheduled time: the explicit delay, or
+    /// the estimated time minus the schedule
+    nonisolated static func delay(of stopUpdate: StopTimeUpdate, scheduledDate: Date) -> Int? {
+        guard let event = stopUpdate.departure ?? stopUpdate.arrival else { return nil }
+        if let delay = event.delay {
+            return delay
+        }
+        return event.time.map { Int($0.timeIntervalSince(scheduledDate).rounded()) }
+    }
+
+    /// A scheduled visit of a trip to a stop on one service day
+    struct ScheduledVisit {
+        let stopTime: StopTime
+        let serviceDay: Date
+    }
+
+    /// Arrivals at a stop around `now`, from today's and (after midnight) yesterday's service,
+    /// combined with real-time when the feed is available
+    func buildStopArrivals(stopId: String, limit: Int, now: Date) async throws -> StopArrivals {
+        let (updates, realtime) = await tripUpdatesForArrivals()
+        // Departures already due are only worth reading when real-time can show them running late
+        let visits = try await scheduledVisits(stopId: stopId, limit: limit, now: now, includeRecent: !updates.isEmpty)
+        var lookup = StaticLookup(scheduleService: scheduleService, routeService: routeService)
+
         var arrivals: [Arrival] = []
-        let now = Date()
-
-        for stopTime in stopTimes {
-            guard
-                let trip = try await scheduleService.fetchTrip(id: stopTime.tripId),
-                let route = try await routeService.fetchRoute(id: trip.routeId),
-                let scheduledDate = convertStopTimeToDate(stopTime.departureTime, on: now) else
-            {
-                continue
+        for visit in visits {
+            if let arrival = try await arrival(stopId: stopId, visit: visit, updates: updates, lookup: &lookup) {
+                arrivals.append(arrival)
             }
-
-            // Filter out trips whose service is not active today
-            // This prevents showing trips from special calendars (holidays, etc.)
-            let isActive = try await scheduleService.isServiceActive(serviceId: trip.serviceId, on: now)
-            guard isActive else {
-                Logger.database.debug(
-                    "Skipping trip \(trip.id) with inactive service \(trip.serviceId)"
-                )
-                continue
-            }
-
-            let (estimatedDate, delay) = extractRealtimeInfo(
-                for: stopId,
-                stopTime: stopTime,
-                tripUpdate: tripUpdateMap[trip.id],
-                scheduledDate: scheduledDate
-            )
-
-            arrivals.append(Arrival(
-                stopId: stopId,
-                route: route,
-                trip: trip,
-                scheduledTime: scheduledDate,
-                estimatedTime: estimatedDate,
-                delay: delay,
-                realtimeAvailable: estimatedDate != nil,
-                stopSequence: stopTime.stopSequence
-            ))
         }
 
-        return arrivals
+        let upcoming = arrivals.filter { $0.bestTime >= now.addingTimeInterval(-Self.passedArrivalGrace) }
+        return StopArrivals(arrivals: Array(Self.deduplicated(upcoming).prefix(limit)), realtime: realtime)
     }
 
-    /// Extracts real-time information from trip update
-    /// If the feed provides `time` but not `delay`, calculates delay from the difference
-    func extractRealtimeInfo(
-        for stopId: String,
-        stopTime: StopTime,
-        tripUpdate: TripUpdate?,
-        scheduledDate: Date
-    ) -> (estimatedDate: Date?, delay: Int?) {
+    /// Scheduled visits to a stop: the next ones from `now`, and with `includeRecent` those due in the
+    /// last hour, which a late bus has not made yet
+    func scheduledVisits(stopId: String, limit: Int, now: Date, includeRecent: Bool) async throws -> [ScheduledVisit] {
+        var visits: [ScheduledVisit] = []
+        for serviceDay in TransitClock.activeServiceDays(at: now) {
+            let nowTime = TransitClock.gtfsTime(of: now, serviceDay: serviceDay)
+            if includeRecent {
+                let recent = try await scheduleService.fetchDepartures(
+                    stopId: stopId,
+                    serviceDay: serviceDay,
+                    fromTime: TransitClock.gtfsTime(
+                        of: now.addingTimeInterval(-Self.lateBusLookBehind),
+                        serviceDay: serviceDay
+                    ),
+                    beforeTime: nowTime,
+                    limit: 100
+                )
+                visits += recent.map { ScheduledVisit(stopTime: $0, serviceDay: serviceDay) }
+            }
+            let next = try await scheduleService.fetchDepartures(
+                stopId: stopId,
+                serviceDay: serviceDay,
+                fromTime: nowTime,
+                limit: limit * 2
+            )
+            visits += next.map { ScheduledVisit(stopTime: $0, serviceDay: serviceDay) }
+        }
+        return visits
+    }
+
+    /// The arrival for a scheduled visit with its real-time estimate, or nil when the trip is
+    /// canceled, the stop skipped or the bus already past
+    func arrival(
+        stopId: String,
+        visit: ScheduledVisit,
+        updates: [TripUpdate],
+        lookup: inout StaticLookup
+    ) async throws -> Arrival? {
+        let departure = visit.stopTime.departureTime
         guard
-            let update = tripUpdate,
-            let stopTimeUpdate = update.stopTimeUpdates.first(where: {
-                $0.stopId == stopId || $0.stopSequence == stopTime.stopSequence
-            }) else
+            let trip = try await lookup.trip(id: visit.stopTime.tripId),
+            let route = try await lookup.route(id: trip.routeId),
+            let scheduledDate = TransitClock.date(gtfsTime: departure, serviceDay: visit.serviceDay) else
         {
-            return (nil, nil)
+            return nil
         }
 
-        let event = stopTimeUpdate.departure ?? stopTimeUpdate.arrival
-        guard let event else { return (nil, nil) }
-
-        let estimatedDate = event.time ?? event.delay.map {
-            scheduledDate.addingTimeInterval(TimeInterval($0))
+        let estimate = try await realtimeEstimate(
+            for: visit,
+            trip: trip,
+            scheduledDate: scheduledDate,
+            updates: updates,
+            lookup: &lookup
+        )
+        let estimatedTime: Date?
+        let delay: Int?
+        switch estimate {
+        case .skipped, .passed, .canceled:
+            return nil
+        case .none:
+            (estimatedTime, delay) = (nil, nil)
+        case .estimate(let time, let seconds):
+            (estimatedTime, delay) = (time, seconds)
         }
 
-        // Use explicit delay if provided, otherwise calculate from time difference
-        let delay: Int? = if let explicitDelay = event.delay {
-            explicitDelay
-        } else if let estimated = estimatedDate {
-            Int(estimated.timeIntervalSince(scheduledDate))
-        } else {
-            nil
-        }
-
-        return (estimatedDate, delay)
+        return Arrival(
+            stopId: stopId,
+            route: route,
+            trip: trip,
+            scheduledTime: scheduledDate,
+            estimatedTime: estimatedTime,
+            delay: delay,
+            realtimeAvailable: estimatedTime != nil,
+            stopSequence: visit.stopTime.stopSequence
+        )
     }
 
-    /// Fetches real-time data for a specific trip
+    /// Real-time estimate of a visit from the feed's updates, matching its trip run first
+    func realtimeEstimate(
+        for visit: ScheduledVisit,
+        trip: Trip,
+        scheduledDate: Date,
+        updates: [TripUpdate],
+        lookup: inout StaticLookup
+    ) async throws -> RealtimeEstimate {
+        guard !updates.isEmpty else { return .none }
+        let tripStopTimes = try await lookup.stopTimes(tripId: trip.id)
+        guard
+            let firstDeparture = tripStopTimes.first?.departureTime,
+            let update = findMatchingTripUpdate(
+                for: trip,
+                firstDepartureTime: firstDeparture,
+                serviceDate: TransitClock.serviceDateString(visit.serviceDay),
+                in: updates
+            ) else
+        {
+            return .none
+        }
+        if update.trip.scheduleRelationship == .canceled {
+            return .canceled
+        }
+        return realtimeEstimate(
+            for: visit.stopTime,
+            scheduledDate: scheduledDate,
+            tripStopTimes: tripStopTimes,
+            serviceDay: visit.serviceDay,
+            update: update
+        )
+    }
+
+    /// Trip updates for arrivals: real-time is optional, so a failing or stale feed gives the
+    /// timetable instead of an error
+    func tripUpdatesForArrivals() async -> (updates: [TripUpdate], status: RealtimeStatus) {
+        do {
+            let feed = try await realtimeService.fetchTripUpdateFeed()
+            return (feed.updates, .available(feedTime: feed.timestamp))
+        } catch {
+            Logger.network.warning("Real-time trip updates unavailable: \(error.localizedDescription)")
+            return ([], .unavailable)
+        }
+    }
+
+    /// Sorted by best time, without exact duplicates: different trip IDs with the same route,
+    /// destination, direction and time are the same service published twice
+    static func deduplicated(_ arrivals: [Arrival]) -> [Arrival] {
+        var seenKeys = Set<String>()
+        return arrivals
+            .sorted { $0.bestTime < $1.bestTime }
+            .filter { arrival in
+                let headsign = arrival.trip.headsign ?? ""
+                let direction = arrival.trip.directionId ?? 0
+                let time = Int(arrival.bestTime.timeIntervalSince1970)
+                return seenKeys.insert("\(arrival.route.id)_\(headsign)_\(direction)_\(time)").inserted
+            }
+    }
+
+    // MARK: - Trip Details
+
+    /// The service day a trip is running on around `now`: today's run unless yesterday's is still
+    /// on the road after midnight
+    func serviceDay(for trip: Trip, stopTimes: [StopTime], at now: Date) async throws -> Date {
+        let days = TransitClock.activeServiceDays(at: now)
+        for serviceDay in days {
+            guard try await scheduleService.activeServiceIds(onServiceDay: serviceDay).contains(trip.serviceId) else {
+                continue
+            }
+            if
+                let last = stopTimes.last,
+                let end = TransitClock.date(gtfsTime: last.arrivalTime, serviceDay: serviceDay),
+                end >= now.addingTimeInterval(-Self.lateBusLookBehind)
+            {
+                return serviceDay
+            }
+        }
+        return days[0]
+    }
+
+    /// Real-time data for a trip: its update and vehicle, fetched together. Real-time is optional,
+    /// so feed failures give nil instead of an error.
     func fetchRealtimeData(
-        tripId: String
-    ) async throws -> (tripUpdate: TripUpdate?, vehiclePosition: VehiclePosition?) {
-        let tripUpdates = try await realtimeService.fetchTripUpdates()
-        let tripUpdate = tripUpdates.first { $0.trip.tripId == tripId }
+        trip: Trip,
+        stopTimes: [StopTime],
+        serviceDay: Date
+    ) async -> (tripUpdate: TripUpdate?, vehiclePosition: VehiclePosition?) {
+        async let updatesTask = try? realtimeService.fetchTripUpdateFeed().updates
+        async let positionsTask = try? realtimeService.fetchVehiclePositions()
+        let (updates, positions) = await (updatesTask ?? [], positionsTask ?? [])
 
-        let vehiclePositions = try await realtimeService.fetchVehiclePositions()
-        let vehiclePosition = vehiclePositions.first { $0.trip?.tripId == tripId }
-
+        let tripUpdate = stopTimes.first.flatMap { first in
+            findMatchingTripUpdate(
+                for: trip,
+                firstDepartureTime: first.departureTime,
+                serviceDate: TransitClock.serviceDateString(serviceDay),
+                in: updates
+            )
+        }
+        let vehiclePosition = Self.vehicle(
+            for: trip,
+            firstDepartureTime: stopTimes.first?.departureTime,
+            update: tripUpdate,
+            in: positions
+        )
         return (tripUpdate, vehiclePosition)
     }
 
-    /// Builds stop arrivals for a trip
+    /// The vehicle running a trip: by trip ID, by the matched update's trip or vehicle, or by
+    /// route + start time when the feeds use other trip IDs
+    nonisolated static func vehicle(
+        for trip: Trip,
+        firstDepartureTime: String?,
+        update: TripUpdate?,
+        in positions: [VehiclePosition]
+    ) -> VehiclePosition? {
+        if let byTrip = positions.first(where: { $0.trip?.tripId == trip.id }) {
+            return byTrip
+        }
+        if
+            let updateTripId = update?.trip.tripId,
+            let byUpdate = positions.first(where: { $0.trip?.tripId == updateTripId })
+        {
+            return byUpdate
+        }
+        if
+            let vehicleId = update?.vehicle?.id, !vehicleId.isEmpty,
+            let byVehicle = positions.first(where: { $0.vehicle.id == vehicleId })
+        {
+            return byVehicle
+        }
+        guard let firstDepartureTime else { return nil }
+        return positions.first { position in
+            position.trip?.routeId == trip.routeId && position.trip?.startTime == firstDepartureTime
+        }
+    }
+
+    /// Stop-by-stop arrivals of a trip on a service day, with real-time where the feed has it
     func buildTripStopArrivals(
         stopTimes: [StopTime],
         trip: Trip,
         route: Route,
+        serviceDay: Date,
         tripUpdate: TripUpdate?
-    ) throws -> [Arrival] {
-        let now = Date()
-        return stopTimes.compactMap { stopTime -> Arrival? in
-            guard let scheduledDate = convertStopTimeToDate(stopTime.departureTime, on: now) else {
+    ) -> [Arrival] {
+        stopTimes.compactMap { stopTime -> Arrival? in
+            guard let scheduledDate = TransitClock.date(gtfsTime: stopTime.departureTime, serviceDay: serviceDay) else {
                 return nil
             }
-
-            let (estimatedDate, delay) = extractRealtimeInfoForTrip(
-                stopTime: stopTime,
-                tripUpdate: tripUpdate,
-                scheduledDate: scheduledDate
+            let estimate = realtimeEstimate(
+                for: stopTime,
+                scheduledDate: scheduledDate,
+                tripStopTimes: stopTimes,
+                serviceDay: serviceDay,
+                update: tripUpdate
             )
-
+            let (estimatedTime, delay): (Date?, Int?) = if case .estimate(let time, let seconds) = estimate {
+                (time, seconds)
+            } else {
+                (nil, nil)
+            }
             return Arrival(
                 stopId: stopTime.stopId,
                 route: route,
                 trip: trip,
                 scheduledTime: scheduledDate,
-                estimatedTime: estimatedDate,
+                estimatedTime: estimatedTime,
                 delay: delay,
-                realtimeAvailable: estimatedDate != nil,
+                realtimeAvailable: estimatedTime != nil,
                 stopSequence: stopTime.stopSequence
             )
         }
     }
 
-    /// Extracts real-time info for trip details
-    /// If the feed provides `time` but not `delay`, calculates delay from the difference
-    func extractRealtimeInfoForTrip(
-        stopTime: StopTime,
-        tripUpdate: TripUpdate?,
-        scheduledDate: Date
-    ) -> (estimatedDate: Date?, delay: Int?) {
+    /// Share of the trip done: the vehicle's current stop among the trip's stops (sequences need
+    /// not be numbered 1...n)
+    nonisolated func calculateTripProgress(vehiclePosition: VehiclePosition?, stopTimes: [StopTime]) -> Double? {
         guard
-            let update = tripUpdate,
-            let stopTimeUpdate = update.stopTimeUpdates.first(where: {
-                $0.stopId == stopTime.stopId || $0.stopSequence == stopTime.stopSequence
-            }) else
-        {
-            return (nil, nil)
-        }
-
-        let event = stopTimeUpdate.departure ?? stopTimeUpdate.arrival
-        guard let event else { return (nil, nil) }
-
-        let estimatedDate = event.time ?? event.delay.map {
-            scheduledDate.addingTimeInterval(TimeInterval($0))
-        }
-
-        // Use explicit delay if provided, otherwise calculate from time difference
-        let delay: Int? = if let explicitDelay = event.delay {
-            explicitDelay
-        } else if let estimated = estimatedDate {
-            Int(estimated.timeIntervalSince(scheduledDate))
-        } else {
-            nil
-        }
-
-        return (estimatedDate, delay)
-    }
-
-    /// Calculates trip progress
-    func calculateTripProgress(
-        vehiclePosition: VehiclePosition?,
-        stopCount: Int
-    ) -> Double? {
-        guard
-            let currentStopSequence = vehiclePosition?.currentStopSequence,
-            stopCount > 0 else
+            let current = vehiclePosition?.currentStopSequence,
+            let index = stopTimes.firstIndex(where: { $0.stopSequence == current }),
+            !stopTimes.isEmpty else
         {
             return nil
         }
-        return Double(currentStopSequence) / Double(stopCount)
+        return Double(index + 1) / Double(stopTimes.count)
+    }
+}
+
+/// Per-query memo of static lookups, as many arrivals share trips and routes
+struct StaticLookup {
+    let scheduleService: ScheduleService
+    let routeService: RouteService
+    private var trips: [String: Trip?] = [:]
+    private var routes: [String: Route?] = [:]
+    private var tripStopTimes: [String: [StopTime]] = [:]
+
+    init(scheduleService: ScheduleService, routeService: RouteService) {
+        self.scheduleService = scheduleService
+        self.routeService = routeService
     }
 
-    /// Converts a GTFS time string (HH:MM:SS) to a Date on a specific day
-    /// - Parameters:
-    ///   - timeString: Time in HH:MM:SS format (can be > 24:00:00 for next day)
-    ///   - date: Base date
-    /// - Returns: Date combining the day with the time, or nil if invalid
-    func convertStopTimeToDate(_ timeString: String, on date: Date) -> Date? {
-        let components = timeString.split(separator: ":").compactMap { Int($0) }
-        guard components.count == 3 else { return nil }
-
-        var hours = components[0]
-        let minutes = components[1]
-        let seconds = components[2]
-
-        // Handle times > 24:00:00 (next day service)
-        var dayOffset = 0
-        if hours >= 24 {
-            dayOffset = hours / 24
-            hours = hours % 24
+    mutating func trip(id: String) async throws -> Trip? {
+        if let cached = trips[id] {
+            return cached
         }
+        let trip = try await scheduleService.fetchTrip(id: id)
+        trips[id] = trip
+        return trip
+    }
 
-        let calendar = Foundation.Calendar.current
-        var dateComponents = calendar.dateComponents([.year, .month, .day], from: date)
-        dateComponents.hour = hours
-        dateComponents.minute = minutes
-        dateComponents.second = seconds
-
-        guard var result = calendar.date(from: dateComponents) else { return nil }
-
-        if dayOffset > 0 {
-            result = calendar.date(byAdding: .day, value: dayOffset, to: result) ?? result
+    mutating func route(id: String) async throws -> Route? {
+        if let cached = routes[id] {
+            return cached
         }
+        let route = try await routeService.fetchRoute(id: id)
+        routes[id] = route
+        return route
+    }
 
-        return result
+    mutating func stopTimes(tripId: String) async throws -> [StopTime] {
+        if let cached = tripStopTimes[tripId] {
+            return cached
+        }
+        let stopTimes = try await scheduleService.fetchStopTimes(tripId: tripId)
+        tripStopTimes[tripId] = stopTimes
+        return stopTimes
     }
 }

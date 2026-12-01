@@ -7,7 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `getArrivals(stopId:limit:)` returns the arrivals with a `RealtimeStatus`, so apps can tell when they show the timetable only (#4)
+- `TransitClock`: schedule maths in the Europe/Madrid Gregorian calendar, with GTFS service days (#11)
+- `RealtimeService.fetchTripUpdateFeed()` with the feed timestamp; concurrent callers share one download for 10 s (#16)
+
 ### Fixed
+
+- A late bus stays listed after its scheduled time until its estimate passes; arrivals already past drop out (#3)
+- A failing or stale trip updates feed gives the timetable instead of an error (#4, #9)
+- Stop updates match by stop sequence first, so loop lines use the right visit (#5)
+- A delay carries forward from the last earlier stop with an update, as GTFS-RT specifies; `NO_DATA` stops it (#6)
+- Canceled trips, skipped stops and buses already past the stop are no longer listed (#7)
+- One malformed feed entity no longer hides the whole feed; the vehicle descriptor is optional (#8)
+- Feeds older than 3 minutes are not shown as live, and stale vehicle positions are dropped (#9)
+- The route + start time fallback also checks direction and service date (#10)
+- Times, service dates and weekdays no longer depend on the device time zone, locale or calendar (#11)
+- Trips running after midnight belong to the previous service day (#12)
+- Inactive services are filtered in the query, so busy stops no longer come back short (#13)
+- `fetchTripUpdates(stopId:)` and `getRealtimeArrivals` match stops through the static stop times and use departure times (#14)
+- Trip details find the vehicle when feed trip IDs differ, fetch both feeds at once, and compute progress from the stop index (#15)
+- A cancelled request surfaces as `CancellationError`; a dropped connection or 502-504 is retried once (#16)
 
 - `getNextArrivals` no longer borrows real-time data from another trip of the same route when a scheduled trip has no update of its own, which showed arrivals up to two hours early or late
 - Static trips in direction 0 reported `directionId` as `nil` instead of `0`

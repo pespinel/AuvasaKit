@@ -84,33 +84,48 @@ final class ProtobufParserTests: XCTestCase {
         XCTAssertEqual(parsedPosition.occupancyStatus, .manySeatsAvailable)
     }
 
-    func testParseVehiclePositions_WithMissingPosition() async throws {
-        // Create a FeedMessage with vehicle but missing required position
+    func testParseVehiclePositions_SkipsEntityWithoutPositionAndKeepsTheRest() async throws {
+        // One malformed entity must not hide every other bus
         var feedMessage = TransitRealtime_FeedMessage()
         feedMessage.header.gtfsRealtimeVersion = "2.0"
         feedMessage.header.timestamp = UInt64(Date().timeIntervalSince1970)
 
-        var entity = TransitRealtime_FeedEntity()
-        entity.id = "test_vehicle"
+        var broken = TransitRealtime_FeedEntity()
+        broken.id = "no_position"
+        var brokenVehicle = TransitRealtime_VehiclePosition()
+        brokenVehicle.timestamp = UInt64(Date().timeIntervalSince1970)
+        broken.vehicle = brokenVehicle
 
-        var vehicle = TransitRealtime_VehiclePosition()
-        vehicle.timestamp = UInt64(Date().timeIntervalSince1970)
-        // Missing position - this should cause an error
-        entity.vehicle = vehicle
+        var valid = TransitRealtime_FeedEntity()
+        valid.id = "no_descriptor"
+        var validVehicle = TransitRealtime_VehiclePosition()
+        validVehicle.position.latitude = 41.65
+        validVehicle.position.longitude = -4.72
+        // No vehicle descriptor: optional in GTFS-RT
+        valid.vehicle = validVehicle
+
+        feedMessage.entity = [broken, valid]
+        let positions = try await testParser.parseVehiclePositions(feedMessage.serializedData())
+
+        XCTAssertEqual(positions.map(\.id), ["no_descriptor"])
+        XCTAssertEqual(positions.first?.vehicle.id, "no_descriptor")
+    }
+
+    func testParseTripUpdateFeed_UsesHeaderTimestampWhenEntityHasNone() async throws {
+        let generated = Date(timeIntervalSince1970: 1_800_000_000)
+        var feedMessage = TransitRealtime_FeedMessage()
+        feedMessage.header.gtfsRealtimeVersion = "2.0"
+        feedMessage.header.timestamp = UInt64(generated.timeIntervalSince1970)
+
+        var entity = TransitRealtime_FeedEntity()
+        entity.id = "trip"
+        entity.tripUpdate.trip.tripID = "T1"
         feedMessage.entity = [entity]
 
-        let data = try feedMessage.serializedData()
+        let feed = try await testParser.parseTripUpdateFeed(feedMessage.serializedData())
 
-        do {
-            _ = try await testParser.parseVehiclePositions(data)
-            XCTFail("Should have thrown an error")
-        } catch let error as ProtobufParser.ParsingError {
-            if case .missingRequiredField(let field) = error {
-                XCTAssertEqual(field, "position")
-            } else {
-                XCTFail("Wrong error type: \(error)")
-            }
-        }
+        XCTAssertEqual(feed.timestamp, generated)
+        XCTAssertEqual(feed.items.first?.timestamp, generated)
     }
 
     func testParseVehiclePositions_WithInvalidData() async throws {

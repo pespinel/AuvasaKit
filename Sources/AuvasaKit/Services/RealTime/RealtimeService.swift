@@ -2,9 +2,23 @@ import Foundation
 
 /// Service for fetching GTFS Real-Time data
 public actor RealtimeService {
+    /// A feed older than this is treated as unavailable: the server is serving frozen data
+    public static let maxFeedAge: TimeInterval = 180
+
+    /// Vehicle positions older than this are dropped
+    public static let maxVehicleAge: TimeInterval = 300
+
+    /// Screens polling the same feed share one download within this window
+    static let cacheLifetime: TimeInterval = 10
+
     private let apiClient: APIClient
     private let parser: ProtobufParser
     private let scheduleService: ScheduleService
+
+    private var tripUpdatesCache: (date: Date, feed: TripUpdateFeed)?
+    private var tripUpdatesInFlight: Task<TripUpdateFeed, Error>?
+    private var vehiclesCache: (date: Date, positions: [VehiclePosition])?
+    private var vehiclesInFlight: Task<[VehiclePosition], Error>?
 
     /// Creates a new real-time service
     /// - Parameters:
@@ -27,8 +41,33 @@ public actor RealtimeService {
     /// - Returns: Array of vehicle positions
     /// - Throws: NetworkError or ParsingError if the request fails
     public func fetchVehiclePositions() async throws -> [VehiclePosition] {
-        let data = try await apiClient.fetch(from: .vehiclePositions)
-        return try await parser.parseVehiclePositions(data)
+        if let cache = vehiclesCache, Date().timeIntervalSince(cache.date) < Self.cacheLifetime {
+            return cache.positions
+        }
+        if let task = vehiclesInFlight {
+            return try await task.value
+        }
+        let task = Task { [apiClient, parser] in
+            let feed = try await parser.parseVehiclePositionFeed(apiClient.fetch(from: .vehiclePositions))
+            return Self.freshVehicles(feed.items, feedTime: feed.timestamp, now: Date())
+        }
+        vehiclesInFlight = task
+        defer { vehiclesInFlight = nil }
+        let positions = try await task.value
+        vehiclesCache = (Date(), positions)
+        return positions
+    }
+
+    /// Positions recent enough to show: none from a frozen feed, and no vehicle that stopped reporting
+    nonisolated static func freshVehicles(
+        _ positions: [VehiclePosition],
+        feedTime: Date?,
+        now: Date
+    ) -> [VehiclePosition] {
+        if let feedTime, now.timeIntervalSince(feedTime) > maxFeedAge {
+            return []
+        }
+        return positions.filter { now.timeIntervalSince($0.timestamp) <= maxVehicleAge }
     }
 
     /// Fetches vehicle positions filtered by route
@@ -64,78 +103,84 @@ public actor RealtimeService {
     /// - Returns: Array of trip updates
     /// - Throws: NetworkError or ParsingError if the request fails
     public func fetchTripUpdates() async throws -> [TripUpdate] {
-        let data = try await apiClient.fetch(from: .tripUpdates)
-        return try await parser.parseTripUpdates(data)
+        try await fetchTripUpdateFeed().updates
     }
 
-    /// Fetches trip updates filtered by stop
-    /// - Parameter stopId: The stop ID to filter by
-    /// - Returns: Array of trip updates affecting the specified stop
-    /// - Throws: NetworkError or ParsingError if the request fails
+    /// Trip updates and the time the feed was generated. Concurrent callers share one download, and
+    /// a feed older than ``maxFeedAge`` throws ``RealtimeError/staleFeed(generatedAt:)``.
+    public func fetchTripUpdateFeed() async throws -> TripUpdateFeed {
+        if let cache = tripUpdatesCache, Date().timeIntervalSince(cache.date) < Self.cacheLifetime {
+            return cache.feed
+        }
+        if let task = tripUpdatesInFlight {
+            return try await task.value
+        }
+        let task = Task { [apiClient, parser] in
+            let parsed = try await parser.parseTripUpdateFeed(apiClient.fetch(from: .tripUpdates))
+            try Self.checkFreshness(parsed.timestamp, now: Date())
+            return TripUpdateFeed(updates: parsed.items, timestamp: parsed.timestamp)
+        }
+        tripUpdatesInFlight = task
+        defer { tripUpdatesInFlight = nil }
+        let feed = try await task.value
+        tripUpdatesCache = (Date(), feed)
+        return feed
+    }
+
+    nonisolated static func checkFreshness(_ feedTime: Date?, now: Date) throws {
+        if let feedTime, now.timeIntervalSince(feedTime) > maxFeedAge {
+            throw RealtimeError.staleFeed(generatedAt: feedTime)
+        }
+    }
+
+    /// Trip updates with a prediction for a stop. The AUVASA feed gives stop sequences, not stop
+    /// IDs, so they are matched through the static stop times of each trip at the stop.
     public func fetchTripUpdates(stopId: String) async throws -> [TripUpdate] {
         let updates = try await fetchTripUpdates()
+        let sequences = try await stopSequencesByTrip(at: stopId)
         return updates.filter { update in
-            update.stopTimeUpdates.contains { stopTime in
-                stopTime.stopId == stopId
+            update.stopTimeUpdates.contains { stopUpdate in
+                Self.isUpdate(stopUpdate, forStop: stopId, tripId: update.trip.tripId, sequences: sequences)
             }
         }
     }
 
-    /// Fetches real-time arrivals at a stop with future arrival times
-    ///
-    /// Combines GTFS-RT trip updates with GTFS static data to match stopSequence
-    /// with stopId, since AUVASA's GTFS-RT feed only includes stopSequence.
-    ///
-    /// - Parameters:
-    ///   - stopId: The stop ID to get arrivals for
-    ///   - limit: Maximum number of arrivals to return
-    /// - Returns: Array of trip updates sorted by arrival time
-    /// - Throws: NetworkError or ParsingError if the request fails
+    /// Real-time predictions for a stop, soonest first. Uses the departure time, or the arrival
+    /// time where the feed gives only that (the first stop has only a departure).
     public func fetchRealtimeArrivals(stopId: String, limit: Int = 10) async throws -> [TripUpdate] {
-        let allUpdates = try await fetchTripUpdates()
+        let updates = try await fetchTripUpdates()
+        let sequences = try await stopSequencesByTrip(at: stopId)
         let now = Date()
 
-        // GTFS-RT from AUVASA doesn't include stopId, only stopSequence
-        // We need to match using trip data from GTFS static
-        var futureArrivals: [(TripUpdate, Date)] = []
-
-        for update in allUpdates {
-            guard let tripId = update.trip.tripId else { continue }
-
-            // Get stop times for this trip from GTFS static data
-            let stopTimes: [StopTime]
-            do {
-                stopTimes = try await scheduleService.fetchStopTimes(tripId: tripId)
-            } catch {
-                // If GTFS data not available, skip this trip
-                continue
-            }
-
-            // Find stop time updates that match this stop
-            for stopUpdate in update.stopTimeUpdates {
-                guard let sequence = stopUpdate.stopSequence else { continue }
-
-                // Match stopSequence with stopId from static data
-                if
-                    let stopTime = stopTimes.first(where: { $0.stopSequence == sequence }),
-                    stopTime.stopId == stopId,
-                    let arrival = stopUpdate.arrival,
-                    let arrivalTime = arrival.time,
-                    arrivalTime > now
-                {
-                    futureArrivals.append((update, arrivalTime))
-                    break
-                }
-            }
+        let upcoming: [(update: TripUpdate, time: Date)] = updates.compactMap { update in
+            let time = update.stopTimeUpdates
+                .first { Self.isUpdate($0, forStop: stopId, tripId: update.trip.tripId, sequences: sequences) }
+                .flatMap { ($0.departure ?? $0.arrival)?.time }
+            guard let time, time > now else { return nil }
+            return (update, time)
         }
+        return Array(upcoming.sorted { $0.time < $1.time }.prefix(limit).map(\.update))
+    }
 
-        // Sort by arrival time and limit
-        let sorted = futureArrivals
-            .sorted { $0.1 < $1.1 }
-            .prefix(limit)
-            .map(\.0)
+    /// Stop sequences at which each trip visits a stop, in one query
+    private func stopSequencesByTrip(at stopId: String) async throws -> [String: Set<Int>] {
+        let stopTimes = try await scheduleService.fetchStopTimes(stopId: stopId)
+        return stopTimes.reduce(into: [:]) { map, stopTime in
+            map[stopTime.tripId, default: []].insert(stopTime.stopSequence)
+        }
+    }
 
-        return Array(sorted)
+    nonisolated static func isUpdate(
+        _ stopUpdate: StopTimeUpdate,
+        forStop stopId: String,
+        tripId: String?,
+        sequences: [String: Set<Int>]
+    ) -> Bool {
+        if stopUpdate.stopId == stopId {
+            return true
+        }
+        guard let tripId, let sequence = stopUpdate.stopSequence else { return false }
+        return sequences[tripId]?.contains(sequence) == true
     }
 
     // MARK: - Alerts

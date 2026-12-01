@@ -4,6 +4,8 @@ import Foundation
 /// Service for querying GTFS schedule data (stop times, trips, calendars)
 public actor ScheduleService {
     private let databaseManager: DatabaseManager
+    private var activeServicesCache: [String: Set<String>] = [:]
+    private var tripIdsCache: [Set<String>: Set<String>] = [:]
 
     /// Creates a new schedule service
     /// - Parameter databaseManager: Database manager for accessing schedule data
@@ -195,47 +197,98 @@ public actor ScheduleService {
     ///   - date: Date to check
     /// - Returns: True if service is active on the date
     public func isServiceActive(serviceId: String, on date: Date) async throws -> Bool {
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "yyyyMMdd"
-        let dateString = dateFormatter.string(from: date)
+        try await activeServiceIds(onServiceDay: TransitClock.serviceDay(containing: date)).contains(serviceId)
+    }
 
-        // Check calendar.txt first (base schedule)
-        if let calendar = try await fetchCalendar(serviceId: serviceId) {
-            // Calendar exists: check if date is in range and day of week is active
-            let isBaseActive = calendar.runsOn(date: date)
+    /// Service IDs running on a service day: calendar.txt entries for its weekday and date range,
+    /// plus calendar_dates.txt additions, minus its removals. AUVASA defines every service through
+    /// calendar_dates. Cached per day, as it is asked for on every arrivals query.
+    public func activeServiceIds(onServiceDay serviceDay: Date) async throws -> Set<String> {
+        let dateString = TransitClock.serviceDateString(serviceDay)
+        if let cached = activeServicesCache[dateString] {
+            return cached
+        }
+        let weekday = TransitClock.weekday(of: serviceDay)
+        let context = await databaseManager.newBackgroundContext()
 
-            // Then check calendar_dates for exceptions
-            let calendarDates = try await fetchCalendarDates(serviceId: serviceId)
-            for calendarDate in calendarDates where calendarDate.date == dateString {
-                switch calendarDate.exceptionType {
-                case .added:
-                    return true // Exception adds service on this day
-                case .removed:
-                    return false // Exception removes service on this day
+        let services = try await context.perform {
+            var active = Set<String>()
+            let calendars = try context.fetch(NSFetchRequest<GTFSCalendar>(entityName: "GTFSCalendar"))
+            for gtfsCalendar in calendars {
+                let calendar = self.convertToCalendar(gtfsCalendar)
+                if calendar.runsOn(weekday: weekday), dateString >= calendar.startDate, dateString <= calendar.endDate {
+                    active.insert(calendar.id)
                 }
             }
 
-            return isBaseActive
-        }
-
-        // No calendar.txt entry: service is ONLY active on dates listed in calendar_dates.txt
-        // This is how AUVASA works - all services are defined by calendar_dates exceptions
-        let calendarDates = try await fetchCalendarDates(serviceId: serviceId)
-
-        // If there are no calendar_dates entries, service is never active
-        guard !calendarDates.isEmpty else {
-            return false
-        }
-
-        // Check if today is listed as an "added" exception
-        for calendarDate in calendarDates where calendarDate.date == dateString {
-            if calendarDate.exceptionType == .added {
-                return true
+            let exceptions = NSFetchRequest<GTFSCalendarDate>(entityName: "GTFSCalendarDate")
+            exceptions.predicate = NSPredicate(format: "date == %@", dateString)
+            for exception in try context.fetch(exceptions) {
+                switch ExceptionType(rawValue: Int(exception.exceptionType)) {
+                case .added: active.insert(exception.serviceId)
+                case .removed: active.remove(exception.serviceId)
+                case nil: break
+                }
             }
+            return active
         }
 
-        // Today is not in the list of active dates
-        return false
+        if activeServicesCache.count > 7 {
+            activeServicesCache.removeAll()
+        }
+        activeServicesCache[dateString] = services
+        return services
+    }
+
+    /// Departures at a stop on one service day, from a GTFS time ("HH:MM:SS", may exceed 24h) and
+    /// optionally before another, only for trips whose service runs that day, soonest first
+    public func fetchDepartures(
+        stopId: String,
+        serviceDay: Date,
+        fromTime: String,
+        beforeTime: String? = nil,
+        limit: Int
+    ) async throws -> [StopTime] {
+        let services = try await activeServiceIds(onServiceDay: serviceDay)
+        guard !services.isEmpty else { return [] }
+        let tripIds = try await tripIds(forServices: services)
+        guard !tripIds.isEmpty else { return [] }
+
+        let context = await databaseManager.newBackgroundContext()
+        return try await context.perform {
+            let fetchRequest = NSFetchRequest<GTFSStopTime>(entityName: "GTFSStopTime")
+            var predicates = [
+                NSPredicate(format: "stopId == %@ AND departureTime >= %@", stopId, fromTime),
+                NSPredicate(format: "tripId IN %@", tripIds)
+            ]
+            if let beforeTime {
+                predicates.append(NSPredicate(format: "departureTime < %@", beforeTime))
+            }
+            fetchRequest.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
+            fetchRequest.sortDescriptors = [NSSortDescriptor(key: "departureTime", ascending: true)]
+            fetchRequest.fetchLimit = limit
+            return try context.fetch(fetchRequest).map { self.convertToStopTime($0) }
+        }
+    }
+
+    /// Trip IDs of a set of services, cached for the services last asked for
+    private func tripIds(forServices services: Set<String>) async throws -> Set<String> {
+        if let cached = tripIdsCache[services] {
+            return cached
+        }
+        let context = await databaseManager.newBackgroundContext()
+        let ids = try await context.perform {
+            let fetchRequest = NSFetchRequest<NSDictionary>(entityName: "GTFSTrip")
+            fetchRequest.resultType = .dictionaryResultType
+            fetchRequest.propertiesToFetch = ["id"]
+            fetchRequest.predicate = NSPredicate(format: "serviceId IN %@", services)
+            return try Set(context.fetch(fetchRequest).compactMap { $0["id"] as? String })
+        }
+        if tripIdsCache.count > 4 {
+            tripIdsCache.removeAll()
+        }
+        tripIdsCache[services] = ids
+        return ids
     }
 
     // MARK: - Shapes

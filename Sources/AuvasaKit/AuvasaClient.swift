@@ -228,12 +228,20 @@ public actor AuvasaClient {
         stopId: String,
         limit: Int = 10
     ) async throws -> [StopTime] {
-        let currentTime = getCurrentTimeString()
-        return try await scheduleService.fetchUpcomingDepartures(
-            stopId: stopId,
-            afterTime: currentTime,
-            limit: limit
-        )
+        let now = Date()
+        var departures: [(stopTime: StopTime, date: Date)] = []
+        for serviceDay in TransitClock.activeServiceDays(at: now) {
+            let stopTimes = try await scheduleService.fetchDepartures(
+                stopId: stopId,
+                serviceDay: serviceDay,
+                fromTime: TransitClock.gtfsTime(of: now, serviceDay: serviceDay),
+                limit: limit
+            )
+            departures += stopTimes.compactMap { stopTime in
+                TransitClock.date(gtfsTime: stopTime.departureTime, serviceDay: serviceDay).map { (stopTime, $0) }
+            }
+        }
+        return Array(departures.sorted { $0.date < $1.date }.prefix(limit).map(\.stopTime))
     }
 
     /// Gets next real-time arrivals at a stop from GTFS-RT data
@@ -301,63 +309,20 @@ public actor AuvasaClient {
         stopId: String,
         limit: Int = 10
     ) async throws -> [Arrival] {
-        // Get scheduled departures (we fetch more than limit to account for filtering and duplicates)
-        let scheduled = try await getScheduledDepartures(stopId: stopId, limit: limit * 3)
+        try await getArrivals(stopId: stopId, limit: limit).arrivals
+    }
 
-        // Get all real-time updates
-        let realtimeUpdates = try await realtimeService.fetchTripUpdates()
-
-        // Build combined arrivals using smart matching strategies
-        let arrivals = try await buildArrivals(
-            from: scheduled,
-            stopId: stopId,
-            realtimeUpdates: realtimeUpdates
-        )
-
-        // Sort by time first to ensure consistent deduplication
-        let sortedArrivals = arrivals.sorted { $0.bestTime < $1.bestTime }
-
-        // Deduplicate by route + headsign + time
-        // Different tripIds with same route, destination, and arrival time represent the same service
-        Logger.database.info("🔍 Before deduplication: \(sortedArrivals.count) arrivals")
-
-        var seenKeys = Set<String>()
-        let uniqueArrivals = sortedArrivals.filter { arrival in
-            // Create unique key: routeId + headsign + directionId + bestTime (EXACT, no rounding)
-            // - Use bestTime instead of scheduledTime because that's what users see
-            // - Don't round time - different estimated times mean different buses
-            // - Include directionId to keep buses going in opposite directions
-            // - Only filter if EXACT same time (to the second) - true duplicates from bad data
-            let headsign = arrival.trip.headsign ?? ""
-            let direction = arrival.trip.directionId ?? 0
-            let timeInterval = Int(arrival.bestTime.timeIntervalSince1970) // No rounding - exact time
-            let uniqueKey = "\(arrival.route.id)_\(headsign)_\(direction)_\(timeInterval)"
-
-            if seenKeys.contains(uniqueKey) {
-                Logger.database.info(
-                    """
-                      ❌ Filtering Route \(arrival.route.shortName) → \(headsign) (dir:\(direction)): \
-                    duplicate [TripID: \(arrival.trip.id)]
-                    """
-                )
-                return false
-            }
-
-            seenKeys.insert(uniqueKey)
-            Logger.database.info(
-                """
-                  ✅ Keeping Route \(arrival.route.shortName) → \(headsign) (dir:\(direction)) \
-                at \(arrival.bestTime) [TripID: \(arrival.trip.id)]
-                """
-            )
-            return true
-        }
-        Logger.database.info("🔍 After deduplication: \(uniqueArrivals.count) unique arrivals")
-
-        // Sort by best time and limit
-        let sorted = Array(uniqueArrivals.sorted { $0.bestTime < $1.bestTime }.prefix(limit))
-        Logger.database.info("🔍 After sorting and limiting to \(limit): \(sorted.count) arrivals")
-        return sorted
+    /// Gets next arrivals at a stop and whether real-time data was available
+    ///
+    /// Like ``getNextArrivals(stopId:limit:)``, plus the real-time status, so apps can say when they
+    /// are showing the timetable only:
+    /// - a late bus stays listed after its scheduled time until its estimate passes;
+    /// - an arrival is dropped once its best time has passed, or when its trip is canceled or the
+    ///   stop skipped;
+    /// - a failing or stale real-time feed gives the timetable instead of an error;
+    /// - trips of yesterday's service still running after midnight are included.
+    public func getArrivals(stopId: String, limit: Int = 10) async throws -> StopArrivals {
+        try await buildStopArrivals(stopId: stopId, limit: limit, now: Date())
     }
 
     // MARK: - Service Alerts
@@ -797,19 +762,22 @@ public actor AuvasaClient {
         }
 
         let stopTimes = try await scheduleService.fetchStopTimes(tripId: tripId)
-        let (tripUpdate, vehiclePosition) = try await fetchRealtimeData(tripId: tripId)
+        let serviceDay = try await serviceDay(for: trip, stopTimes: stopTimes, at: Date())
+        let (tripUpdate, vehiclePosition) = await fetchRealtimeData(
+            trip: trip,
+            stopTimes: stopTimes,
+            serviceDay: serviceDay
+        )
 
-        let stopArrivals = try buildTripStopArrivals(
+        let stopArrivals = buildTripStopArrivals(
             stopTimes: stopTimes,
             trip: trip,
             route: route,
+            serviceDay: serviceDay,
             tripUpdate: tripUpdate
         )
 
-        let progress = calculateTripProgress(
-            vehiclePosition: vehiclePosition,
-            stopCount: stopArrivals.count
-        )
+        let progress = calculateTripProgress(vehiclePosition: vehiclePosition, stopTimes: stopTimes)
 
         return TripDetails(
             trip: trip,
