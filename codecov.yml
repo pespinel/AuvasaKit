@@ -1,0 +1,3 @@
+# Coverage is measured on the library, not on the tests that exercise it
+ignore:
+  - "Tests/**/*"

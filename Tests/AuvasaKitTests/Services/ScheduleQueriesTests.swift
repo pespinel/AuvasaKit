@@ -66,23 +66,25 @@ final class ScheduleQueriesTests: XCTestCase {
     }
 
     func testTripIdsForManyServiceSetsStayCorrect() async throws {
-        let fixture = GTFSFixture(trips: [
-            .init(id: "T1", route: "R1", stops: [("S", "10:00:00")]),
-            .init(id: "T2", route: "R1", service: "NEVER", stops: [("S", "10:05:00")])
-        ])
+        // A different extra service each day of a week: every day has its own set of services
+        let days = (1...7).map { Self.day(2_026, 12, $0) }
+        let fixture = GTFSFixture(
+            trips: [.init(id: "T1", route: "R1", stops: [("S", "10:00:00")])]
+                + (1...7)
+                .map { .init(id: "X\($0)", route: "R2", service: "EXTRA\($0)", stops: [("S", "10:0\($0):00")]) },
+            calendarDates: (1...7).map { "EXTRA\($0),2026120\($0),1" }
+        )
         let client = try await FeedHarness.client(gtfs: fixture)
-        let serviceDay = Self.day(2_026, 12, 2)
 
-        // Several distinct service sets in a row exercise the cache eviction
-        for limit in 1...6 {
+        // Past the cache's few entries, earlier sets are evicted and must still come out right
+        for (index, day) in Array(days.enumerated()) + Array(days.enumerated()) {
             let departures = try await client.scheduleService.fetchDepartures(
                 stopId: "S",
-                serviceDay: serviceDay,
+                serviceDay: day,
                 fromTime: "09:00:00",
-                limit: limit
+                limit: 10
             )
-            XCTAssertEqual(departures.map(\.tripId), ["T1"])
-            _ = try await client.scheduleService.activeServiceIds(onServiceDay: Self.day(2_026, 11, limit))
+            XCTAssertEqual(departures.map(\.tripId), ["T1", "X\(index + 1)"])
         }
     }
 }

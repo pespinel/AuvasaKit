@@ -9,6 +9,7 @@ final class StubURLProtocol: URLProtocol {
         let status: Int
         let body: Data
         var error: URLError.Code?
+        var delay: TimeInterval = 0
     }
 
     static let host = "stub.auvasa.test"
@@ -16,8 +17,8 @@ final class StubURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var responses: [String: Response] = [:]
     nonisolated(unsafe) private static var requestCounts: [String: Int] = [:]
 
-    static func set(_ path: String, status: Int = 200, body: Data = Data()) {
-        lock.withLock { responses[path] = Response(status: status, body: body) }
+    static func set(_ path: String, status: Int = 200, body: Data = Data(), delay: TimeInterval = 0) {
+        lock.withLock { responses[path] = Response(status: status, body: body, delay: delay) }
     }
 
     /// Fails requests to `path` as the network would, e.g. with `.notConnectedToInternet`
@@ -51,6 +52,16 @@ final class StubURLProtocol: URLProtocol {
             Self.requestCounts[path, default: 0] += 1
             return Self.responses[path]
         } ?? Response(status: 404, body: Data())
+        if response.delay > 0 {
+            DispatchQueue.global().asyncAfter(deadline: .now() + response.delay) { [weak self] in
+                self?.respond(with: response, url: url)
+            }
+        } else {
+            respond(with: response, url: url)
+        }
+    }
+
+    private func respond(with response: Response, url: URL) {
         if let code = response.error {
             client?.urlProtocol(self, didFailWithError: URLError(code))
             return

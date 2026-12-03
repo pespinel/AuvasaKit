@@ -39,6 +39,8 @@ final class StopArrivalsTests: XCTestCase {
         .init(id: "NEXT", route: "R1", stops: [("A", "10:05:00"), ("S", "10:10:00"), ("B", "10:15:00")]),
         // The same service published again under another trip ID
         .init(id: "NEXT_DUP", route: "R1", stops: [("A", "10:05:00"), ("S", "10:10:00"), ("B", "10:15:00")]),
+        // A trip of a route missing from routes.txt: nothing to show it with
+        .init(id: "NO_ROUTE", route: "R9", stops: [("A", "10:06:00"), ("S", "10:11:00")]),
         // A service that doesn't run today
         .init(id: "HOLIDAY", route: "R1", service: "NEVER", stops: [("A", "10:07:00"), ("S", "10:12:00")]),
         .init(id: "CANCELED", route: "R1", stops: [("A", "10:15:00"), ("S", "10:20:00")]),
@@ -128,6 +130,7 @@ final class StopArrivalsTests: XCTestCase {
         let result = try await client.buildStopArrivals(stopId: "S", limit: 10, now: now)
 
         XCTAssertEqual(result.realtime, .unavailable)
+        XCTAssertFalse(result.realtime.isAvailable)
         // Without real-time, buses already due are not looked at
         XCTAssertEqual(
             result.arrivals.map(Self.service),

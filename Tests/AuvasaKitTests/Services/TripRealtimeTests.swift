@@ -67,6 +67,76 @@ final class TripRealtimeTests: XCTestCase {
         XCTAssertTrue(details.stopArrivals.allSatisfy { !$0.realtimeAvailable })
     }
 
+    func testTripNotRunningTodayStillHasItsTimetable() async throws {
+        var fixture = runningTrip()
+        fixture.trips.append(.init(
+            id: "SUNDAYS",
+            route: "R2",
+            service: "NEVER",
+            stops: [("A", "08:00:00"), ("B", "08:10:00")]
+        ))
+        StubURLProtocol.set(FeedHarness.tripUpdatesPath, status: 404)
+        StubURLProtocol.set(FeedHarness.vehiclesPath, status: 404)
+        let client = try await FeedHarness.client(gtfs: fixture)
+
+        let details = try await client.getTripDetails(tripId: "SUNDAYS")
+
+        let today = TransitClock.serviceDay(containing: Date())
+        XCTAssertEqual(
+            details.stopArrivals.first?.scheduledTime,
+            TransitClock.date(gtfsTime: "08:00:00", serviceDay: today)
+        )
+        XCTAssertFalse(details.realtimeAvailable)
+    }
+
+    func testStaticDataUpdateDownloadsAndImportsTheFeed() async throws {
+        let fixture = runningTrip()
+        try StubURLProtocol.set("/gtfs", body: fixture.zip())
+        URLProtocol.registerClass(StubURLProtocol.self)
+        defer { URLProtocol.unregisterClass(StubURLProtocol.self) }
+        let client = try await FeedHarness.client(gtfs: GTFSFixture(trips: []))
+
+        try await client.updateStaticData()
+
+        let trip = try await client.getTrip(id: "RUN")
+        XCTAssertEqual(trip?.routeId, "R1")
+    }
+
+    func testConcurrentVehicleReadsShareOneDownload() async throws {
+        try StubURLProtocol.set(
+            FeedHarness.vehiclesPath,
+            body: RealtimeFeed.vehicles([.init(id: "LIVE", tripId: "RUN", routeId: "R1")]),
+            delay: 0.2
+        )
+        let client = try await FeedHarness.client(gtfs: runningTrip())
+
+        async let first = client.fetchVehiclePositions()
+        async let second = client.fetchVehiclePositions(routeId: "R1")
+        let (all, onR1) = try await (first, second)
+
+        XCTAssertEqual(all.map(\.vehicle.id), ["LIVE"])
+        XCTAssertEqual(onR1.map(\.vehicle.id), ["LIVE"])
+        XCTAssertEqual(StubURLProtocol.requests(to: FeedHarness.vehiclesPath), 1)
+    }
+
+    func testCancellingARequestIsNotANetworkError() async throws {
+        StubURLProtocol.set(FeedHarness.alertsPath, body: Data(), delay: 2)
+        let client = try await FeedHarness.client(gtfs: runningTrip())
+
+        // Cancelled while the request is in flight
+        let inFlight = Task { try await client.fetchAlerts() }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        inFlight.cancel()
+        await XCTAssertThrowsCancellation(try await inFlight.value)
+
+        // Cancelled before the request starts
+        let cancelledFirst = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await client.fetchAlerts()
+        }
+        await XCTAssertThrowsCancellation(try await cancelledFirst.value)
+    }
+
     func testUnknownTripThrows() async throws {
         let client = try await FeedHarness.client(gtfs: runningTrip())
 
@@ -217,6 +287,21 @@ private func XCTAssertThrowsNetworkError(
         XCTFail("expected a NetworkError", file: file, line: line)
     } catch let error as NetworkError {
         XCTAssertTrue(matches(error), "unexpected \(error)", file: file, line: line)
+    } catch {
+        XCTFail("unexpected \(error)", file: file, line: line)
+    }
+}
+
+private func XCTAssertThrowsCancellation(
+    _ expression: @autoclosure () async throws -> some Any,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async {
+    do {
+        _ = try await expression()
+        XCTFail("expected a CancellationError", file: file, line: line)
+    } catch is CancellationError {
+        // expected
     } catch {
         XCTFail("unexpected \(error)", file: file, line: line)
     }

@@ -125,4 +125,9 @@ final class RealtimeEstimateTests: XCTestCase {
         let result = estimate(at: 3, [StopTimeUpdate(stopId: "B", departure: TimeEvent(delay: 45))])
         XCTAssertEqual(result, late(45, at: 3))
     }
+
+    func testUpdateWithoutTimesOrDelayMeansSchedule() {
+        // An update for this trip that says nothing about times: neither stop times nor a trip delay
+        XCTAssertEqual(estimate(at: 3, []), RealtimeEstimate.none)
+    }
 }

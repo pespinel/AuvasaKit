@@ -7,8 +7,8 @@ import Foundation
 /// on daylight saving days, and they can exceed 24:00:00 for trips that run past midnight. A moment
 /// in time can therefore belong to two service days: today's, and yesterday's late trips.
 public enum TransitClock {
-    /// The agency's time zone (agency.txt)
-    public static let timeZone = TimeZone(identifier: "Europe/Madrid") ?? .current
+    /// The agency's time zone (agency.txt). Every Apple platform ships it, so there is no fallback.
+    public static let timeZone = TimeZone(identifier: "Europe/Madrid")! // swiftlint:disable:this force_unwrapping
 
     /// Gregorian calendar in the agency's time zone
     public static let calendar: Foundation.Calendar = {

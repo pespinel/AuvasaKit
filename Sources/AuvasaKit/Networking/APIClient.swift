@@ -71,13 +71,12 @@ public actor APIClient {
         } catch let error as NetworkError {
             throw error
         } catch let error as URLError {
-            // A cancelled task is not a network failure: let callers see the cancellation
+            // A cancelled task is not a network failure: let callers see the cancellation. URLSession
+            // reports it as URLError.cancelled, whether the task was cancelled before or during the request
             if error.code == .cancelled, Task.isCancelled {
                 throw CancellationError()
             }
             throw mapURLError(error)
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
             throw NetworkError.unknown(error)
         }
