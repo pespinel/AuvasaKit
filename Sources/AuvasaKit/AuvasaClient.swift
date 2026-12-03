@@ -90,7 +90,13 @@ public actor AuvasaClient {
     /// Creates a new AUVASA client
     /// - Parameter configuration: Client configuration
     public init(configuration: Configuration = .default) {
+        self.init(configuration: configuration, sessionConfiguration: .default)
+    }
+
+    /// Creates a client whose requests go through `sessionConfiguration` (tests stub the feeds there)
+    init(configuration: Configuration, sessionConfiguration: URLSessionConfiguration) {
         let apiClient = APIClient(
+            configuration: sessionConfiguration,
             timeout: configuration.timeout,
             endpointConfiguration: configuration.endpointConfiguration
         )
