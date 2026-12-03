@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-03
+
 ### Added
 
 - `getArrivals(stopId:limit:)` returns the arrivals with a `RealtimeStatus`, so apps can tell when they show the timetable only (#4)
@@ -29,7 +31,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fetchTripUpdates(stopId:)` and `getRealtimeArrivals` match stops through the static stop times and use departure times (#14)
 - Trip details find the vehicle when feed trip IDs differ, fetch both feeds at once, and compute progress from the stop index (#15)
 - A cancelled request surfaces as `CancellationError`; a dropped connection or 502-504 is retried once (#16)
-
 - `getNextArrivals` no longer borrows real-time data from another trip of the same route when a scheduled trip has no update of its own, which showed arrivals up to two hours early or late
 - Static trips in direction 0 reported `directionId` as `nil` instead of `0`
 
