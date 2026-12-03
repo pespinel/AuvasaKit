@@ -322,9 +322,12 @@ extension AuvasaClient {
         stopTimes: [StopTime],
         serviceDay: Date
     ) async -> (tripUpdate: TripUpdate?, vehiclePosition: VehiclePosition?) {
-        async let updatesTask = try? realtimeService.fetchTripUpdateFeed().updates
-        async let positionsTask = try? realtimeService.fetchVehiclePositions()
-        let (updates, positions) = await (updatesTask ?? [], positionsTask ?? [])
+        // Two tasks rather than `async let`: with Swift 6.1, `async let` of a `try?` aborts the process
+        // here ("freed pointer was not the last allocation")
+        let updatesTask = Task { try? await realtimeService.fetchTripUpdateFeed().updates }
+        let positionsTask = Task { try? await realtimeService.fetchVehiclePositions() }
+        let updates = await updatesTask.value ?? []
+        let positions = await positionsTask.value ?? []
 
         let tripUpdate = stopTimes.first.flatMap { first in
             findMatchingTripUpdate(
