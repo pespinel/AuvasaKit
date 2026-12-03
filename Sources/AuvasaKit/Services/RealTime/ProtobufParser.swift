@@ -21,39 +21,60 @@ actor ProtobufParser {
         }
     }
 
+    /// Entities of a feed and when the feed was generated (header timestamp), if it says
+    struct ParsedFeed<Item: Sendable>: Sendable {
+        let timestamp: Date?
+        let items: [Item]
+    }
+
     /// Parses vehicle positions from protobuf data
-    /// - Parameter data: Raw protobuf data
-    /// - Returns: Array of vehicle positions
-    /// - Throws: ParsingError if parsing fails
     func parseVehiclePositions(_ data: Data) throws -> [VehiclePosition] {
-        let feedMessage = try TransitRealtime_FeedMessage(serializedBytes: data)
-
-        guard feedMessage.hasHeader else {
-            throw ParsingError.missingRequiredField("header")
-        }
-
-        let entities = feedMessage.entity.filter(\.hasVehicle)
-
-        return try entities.compactMap { entity in
-            try convertVehiclePosition(entity.vehicle, id: entity.id)
-        }
+        try parseVehiclePositionFeed(data).items
     }
 
     /// Parses trip updates from protobuf data
-    /// - Parameter data: Raw protobuf data
-    /// - Returns: Array of trip updates
-    /// - Throws: ParsingError if parsing fails
     func parseTripUpdates(_ data: Data) throws -> [TripUpdate] {
-        let feedMessage = try TransitRealtime_FeedMessage(serializedBytes: data)
+        try parseTripUpdateFeed(data).items
+    }
 
+    /// Vehicle positions of a feed. Malformed entities are skipped, not fatal: one bad vehicle must
+    /// not hide every bus.
+    func parseVehiclePositionFeed(_ data: Data) throws -> ParsedFeed<VehiclePosition> {
+        let (feedMessage, timestamp) = try decodeFeed(data)
+        let entities = feedMessage.entity.filter(\.hasVehicle)
+        let items = entities.compactMap { entity in
+            try? convertVehiclePosition(entity.vehicle, id: entity.id, feedTimestamp: timestamp)
+        }
+        logSkipped(entities.count - items.count, kind: "vehicle positions")
+        return ParsedFeed(timestamp: timestamp, items: items)
+    }
+
+    /// Trip updates of a feed. Malformed entities are skipped, not fatal.
+    func parseTripUpdateFeed(_ data: Data) throws -> ParsedFeed<TripUpdate> {
+        let (feedMessage, timestamp) = try decodeFeed(data)
+        let entities = feedMessage.entity.filter(\.hasTripUpdate)
+        let items = entities.compactMap { entity in
+            try? convertTripUpdate(entity.tripUpdate, id: entity.id, feedTimestamp: timestamp)
+        }
+        logSkipped(entities.count - items.count, kind: "trip updates")
+        return ParsedFeed(timestamp: timestamp, items: items)
+    }
+
+    private func decodeFeed(_ data: Data) throws -> (TransitRealtime_FeedMessage, Date?) {
+        let feedMessage = try TransitRealtime_FeedMessage(serializedBytes: data)
         guard feedMessage.hasHeader else {
             throw ParsingError.missingRequiredField("header")
         }
+        let header = feedMessage.header
+        let timestamp = header.hasTimestamp && header.timestamp > 0
+            ? Date(timeIntervalSince1970: TimeInterval(header.timestamp))
+            : nil
+        return (feedMessage, timestamp)
+    }
 
-        let entities = feedMessage.entity.filter(\.hasTripUpdate)
-
-        return try entities.compactMap { entity in
-            try convertTripUpdate(entity.tripUpdate, id: entity.id)
+    private func logSkipped(_ count: Int, kind: String) {
+        if count > 0 {
+            Logger.network.warning("Skipped \(count) malformed \(kind)")
         }
     }
 
@@ -79,19 +100,17 @@ actor ProtobufParser {
 
     private func convertVehiclePosition(
         _ proto: TransitRealtime_VehiclePosition,
-        id: String
+        id: String,
+        feedTimestamp: Date?
     ) throws -> VehiclePosition {
         guard proto.hasPosition else {
             throw ParsingError.missingRequiredField("position")
         }
 
-        guard proto.hasVehicle else {
-            throw ParsingError.missingRequiredField("vehicle")
-        }
-
+        // The vehicle descriptor is optional in GTFS-RT: identify the vehicle by its entity then
         return VehiclePosition(
             id: id,
-            vehicle: convertVehicle(proto.vehicle),
+            vehicle: proto.hasVehicle ? convertVehicle(proto.vehicle) : Vehicle(id: id),
             trip: proto.hasTrip ? convertTripDescriptor(proto.trip) : nil,
             position: Coordinate(
                 latitude: Double(proto.position.latitude),
@@ -103,13 +122,16 @@ actor ProtobufParser {
             currentStopId: proto.hasStopID ? proto.stopID : nil,
             status: proto.hasCurrentStatus ? convertVehicleStatus(proto.currentStatus) : nil,
             occupancyStatus: proto.hasOccupancyStatus ? convertOccupancyStatus(proto.occupancyStatus) : nil,
-            timestamp: proto.hasTimestamp ? Date(timeIntervalSince1970: TimeInterval(proto.timestamp)) : Date()
+            timestamp: proto.hasTimestamp
+                ? Date(timeIntervalSince1970: TimeInterval(proto.timestamp))
+                : feedTimestamp ?? Date()
         )
     }
 
     private func convertTripUpdate(
         _ proto: TransitRealtime_TripUpdate,
-        id: String
+        id: String,
+        feedTimestamp: Date?
     ) throws -> TripUpdate {
         guard proto.hasTrip else {
             throw ParsingError.missingRequiredField("trip")
@@ -125,7 +147,9 @@ actor ProtobufParser {
             vehicle: proto.hasVehicle ? convertVehicle(proto.vehicle) : nil,
             stopTimeUpdates: stopTimeUpdates,
             delay: proto.hasDelay ? Int(proto.delay) : nil,
-            timestamp: proto.hasTimestamp ? Date(timeIntervalSince1970: TimeInterval(proto.timestamp)) : Date()
+            timestamp: proto.hasTimestamp
+                ? Date(timeIntervalSince1970: TimeInterval(proto.timestamp))
+                : feedTimestamp ?? Date()
         )
     }
 

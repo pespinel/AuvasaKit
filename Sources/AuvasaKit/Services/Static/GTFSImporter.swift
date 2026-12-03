@@ -51,9 +51,11 @@ public actor GTFSImporter {
     /// Imports GTFS static data
     /// Downloads ZIP, extracts files, parses CSV, and imports to CoreData
     public func importGTFSData() async throws {
-        // 1. Download ZIP
-        let zipData = try await downloadGTFSZip()
+        try await importGTFSData(zipData: downloadGTFSZip())
+    }
 
+    /// Imports a GTFS ZIP already in memory
+    func importGTFSData(zipData: Data) async throws {
         // 2. Extract CSV files
         let csvFiles = try extractCSVFiles(from: zipData)
 

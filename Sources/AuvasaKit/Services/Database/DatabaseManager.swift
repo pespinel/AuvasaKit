@@ -35,20 +35,27 @@ public actor DatabaseManager {
         }
     }
 
+    /// One model for every container: Core Data maps each entity class to a single description
+    private static let model = DatabaseManager.createModel()
+
     /// Initializes the database manager
-    private init() {
+    /// - Parameter inMemory: Keep the store in memory, for tests that need their own database
+    init(inMemory: Bool = false) {
         // Create the model programmatically
-        let model = DatabaseManager.createModel()
-        self.container = NSPersistentContainer(name: "AuvasaKit", managedObjectModel: model)
+        self.container = NSPersistentContainer(name: "AuvasaKit", managedObjectModel: Self.model)
 
         // Configure for in-memory store during tests if needed
+        var inMemory = inMemory
         #if DEBUG
-        if ProcessInfo.processInfo.environment["AUVASA_IN_MEMORY"] == "1" {
-            let description = NSPersistentStoreDescription()
-            description.type = NSInMemoryStoreType
+        inMemory = inMemory || ProcessInfo.processInfo.environment["AUVASA_IN_MEMORY"] == "1"
+        #endif
+        if inMemory {
+            // SQLite at /dev/null lives in memory but, unlike NSInMemoryStoreType, runs the batch
+            // deletes an import starts with
+            let description = NSPersistentStoreDescription(url: URL(fileURLWithPath: "/dev/null"))
+            description.type = NSSQLiteStoreType
             container.persistentStoreDescriptions = [description]
         }
-        #endif
 
         // Load persistent stores
         var loadError: Error?

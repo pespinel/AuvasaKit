@@ -74,14 +74,9 @@ public struct Calendar: Identifiable, Sendable, Equatable, Codable {
 
     /// Checks if service runs on a specific date
     public func runsOn(date: Date) -> Bool {
-        let calendar = Foundation.Calendar.current
-        let weekday = calendar.component(.weekday, from: date)
+        guard runsOn(weekday: TransitClock.weekday(of: date)) else { return false }
 
-        guard runsOn(weekday: weekday) else { return false }
-
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateFormat = "yyyyMMdd"
-        let dateString = dateFormatter.string(from: date)
+        let dateString = TransitClock.serviceDateString(date)
 
         return dateString >= startDate && dateString <= endDate
     }
