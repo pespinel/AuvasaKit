@@ -30,6 +30,7 @@ AuvasaKit provides a comprehensive Swift interface to access real-time and stati
 - Combines real-time updates with static schedules
 - Trip tracking with progress monitoring
 - Nearby vehicle and stop discovery
+- Journey planning between two places, on the device
 - Multi-layer caching for performance
 
 ## Topics
@@ -45,6 +46,7 @@ AuvasaKit provides a comprehensive Swift interface to access real-time and stati
 ### Static Data
 - <doc:StaticData>
 - <doc:Searches>
+- <doc:JourneyPlanning>
 
 ### Core Types
 - ``AuvasaClient``
@@ -54,3 +56,4 @@ AuvasaKit provides a comprehensive Swift interface to access real-time and stati
 - ``Stop``
 - ``Route``
 - ``Arrival``
+- ``Journey``

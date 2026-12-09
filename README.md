@@ -18,6 +18,7 @@ A modern Swift SDK for accessing **AUVASA** (Autobuses Urbanos de Valladolid) da
 - 🔄 **Subscriptions**: AsyncStream for live updates
 - 💾 **Smart Caching**: Multi-layer caching system for better performance
 - 📍 **Geospatial Search**: Find nearby stops and vehicles
+- 🧭 **Journey Planning**: Plan trips between two places on the device, leaving at or arriving by a time
 - 🎯 **Type-Safe**: Strongly typed models with Sendable conformance
 - ✨ **Minimal Dependencies**: Only SwiftProtobuf required
 
@@ -69,7 +70,17 @@ for position in positions {
     print("Bus \(position.vehicle.label ?? ""): \(position.position)")
 }
 
-// 5️⃣ Subscribe to live updates
+// 5️⃣ Plan a journey (walks, buses and transfers)
+let journeys = try await client.planJourney(
+    from: Coordinate(latitude: 41.6520, longitude: -4.7286),
+    to: Coordinate(latitude: 41.6327, longitude: -4.7556),
+    time: .departAt(Date())
+)
+if let best = journeys.first {
+    print("\(best.departure) → \(best.arrival), \(best.transfers) transfers")
+}
+
+// 6️⃣ Subscribe to live updates
 for await updates in client.subscribeToTripUpdates(stopId: "813") {
     print("📍 Updated arrivals: \(updates.count)")
 }
@@ -124,6 +135,7 @@ struct BusMapView: View {
 - [Subscriptions](https://pespinel.github.io/AuvasaKit/documentation/auvasakit/subscriptions) - AsyncStream patterns for live updates
 - [Static Data](https://pespinel.github.io/AuvasaKit/documentation/auvasakit/staticdata) - GTFS queries (stops, routes, schedules)
 - [Search Examples](https://pespinel.github.io/AuvasaKit/documentation/auvasakit/searches) - Advanced search patterns
+- [Journey Planning](https://pespinel.github.io/AuvasaKit/documentation/auvasakit/journeyplanning) - Trips between two places, on the device
 
 ### API Reference
 

@@ -53,6 +53,7 @@ public actor AuvasaClient {
     let gtfsImporter: GTFSImporter
     let databaseManager: DatabaseManager
     let subscriptionManager: SubscriptionManager
+    let plannerTimetable: PlannerTimetable
 
     /// Configuration options for the client
     public struct Configuration {
@@ -104,6 +105,7 @@ public actor AuvasaClient {
         self.stopService = StopService(databaseManager: databaseManager)
         self.routeService = RouteService(databaseManager: databaseManager)
         self.scheduleService = ScheduleService(databaseManager: databaseManager)
+        self.plannerTimetable = PlannerTimetable(databaseManager: databaseManager, stopService: stopService)
         self.realtimeService = RealtimeService(
             apiClient: apiClient,
             scheduleService: scheduleService,
@@ -414,6 +416,7 @@ public actor AuvasaClient {
     /// ```
     public func updateStaticData() async throws {
         try await gtfsImporter.importGTFSData()
+        await plannerTimetable.invalidate()
     }
 
     // MARK: - Stops
