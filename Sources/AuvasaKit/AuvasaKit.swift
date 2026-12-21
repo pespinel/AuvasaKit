@@ -35,7 +35,7 @@
 /// - Swift 5.9+
 public enum AuvasaKit {
     /// The current version of AuvasaKit
-    public static let version = "1.2.0"
+    public static let version = "1.3.0"
 
     /// Creates a new AUVASA client with default configuration
     ///

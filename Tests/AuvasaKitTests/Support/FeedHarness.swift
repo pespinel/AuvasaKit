@@ -121,6 +121,13 @@ struct GTFSFixture {
     var trips: [TripSpec]
     /// calendar_dates.txt rows: "service_id,date,exception_type"
     var calendarDates: [String] = []
+    /// stops.txt rows: "stop_id,stop_code,stop_name,stop_lat,stop_lon"
+    var stops = [
+        "A,1,Plaza A,41.65,-4.72",
+        "S,2,Parada S,41.651,-4.721",
+        "B,3,Plaza B,41.652,-4.722",
+        "C,4,Plaza C,41.653,-4.723"
+    ]
 
     func zip() throws -> Data {
         let tripsCSV = ["trip_id,route_id,service_id,trip_headsign,direction_id"]
@@ -132,13 +139,7 @@ struct GTFSFixture {
                 }
             }
         let files: [String: [String]] = [
-            "stops.txt": [
-                "stop_id,stop_code,stop_name,stop_lat,stop_lon",
-                "A,1,Plaza A,41.65,-4.72",
-                "S,2,Parada S,41.651,-4.721",
-                "B,3,Plaza B,41.652,-4.722",
-                "C,4,Plaza C,41.653,-4.723"
-            ],
+            "stops.txt": ["stop_id,stop_code,stop_name,stop_lat,stop_lon"] + stops,
             "routes.txt": [
                 "route_id,route_short_name,route_long_name,route_type",
                 "R1,1,Línea 1,3",

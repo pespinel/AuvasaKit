@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-09
+
+### Added
+
+- `planJourney(from:to:time:options:)`: on-device journey planning between two places, leaving at a time or arriving by one, with walks to, from and between stops, up to two transfers by default, several departures, and real-time estimates for journeys starting soon (#18)
+- `Journey`, `JourneyLeg`, `JourneyRide`, `JourneyWalk`, `JourneyPlace`, `JourneyTime` and `JourneyOptions`
+
 ## [1.2.0] - 2026-12-03
 
 ### Added
