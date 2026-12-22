@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-22
+
 ### Added
 
 - `DatabaseManager(storeURL:)` keeps the timetable in a file of its own, so an app can import a new one without touching the one in use
