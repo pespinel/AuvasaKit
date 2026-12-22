@@ -38,12 +38,18 @@ public actor DatabaseManager {
     /// One model for every container: Core Data maps each entity class to a single description
     private static let model = DatabaseManager.createModel()
 
+    /// Creates a database in its own file, apart from `shared`
+    ///
+    /// An import empties the database before filling it. An app that updates the timetable while people
+    /// use it can import into a new file, and switch to a client that reads it once it is complete.
+    /// - Parameter storeURL: SQLite file, created if it does not exist. Its folder must exist.
+    public init(storeURL: URL) {
+        self.init(description: NSPersistentStoreDescription(url: storeURL))
+    }
+
     /// Initializes the database manager
     /// - Parameter inMemory: Keep the store in memory, for tests that need their own database
     init(inMemory: Bool = false) {
-        // Create the model programmatically
-        self.container = NSPersistentContainer(name: "AuvasaKit", managedObjectModel: Self.model)
-
         // Configure for in-memory store during tests if needed
         var inMemory = inMemory
         #if DEBUG
@@ -54,6 +60,17 @@ public actor DatabaseManager {
             // deletes an import starts with
             let description = NSPersistentStoreDescription(url: URL(fileURLWithPath: "/dev/null"))
             description.type = NSSQLiteStoreType
+            self.init(description: description)
+        } else {
+            self.init(description: nil)
+        }
+    }
+
+    /// - Parameter description: Where the store is, or nil for the default location
+    private init(description: NSPersistentStoreDescription?) {
+        // Create the model programmatically
+        self.container = NSPersistentContainer(name: "AuvasaKit", managedObjectModel: Self.model)
+        if let description {
             container.persistentStoreDescriptions = [description]
         }
 
